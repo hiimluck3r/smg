@@ -3485,8 +3485,7 @@ async fn a_guarded_commit_remains_available_for_cleanup_when_cancellation_does_n
         data.actual_workers = Some(vec![Arc::clone(&worker)]);
         let preparation = data.host_notes.tokenizer_preparation.clone().unwrap();
         let instance = WorkflowInstanceId::new();
-        let mut state =
-            WorkflowState::new(instance, WorkflowId::new("worker_registration"), data);
+        let mut state = WorkflowState::new(instance, WorkflowId::new("worker_registration"), data);
         state.status = WorkflowStatus::Cancelled;
         state.step_states.insert(
             StepId::new("post_commit"),

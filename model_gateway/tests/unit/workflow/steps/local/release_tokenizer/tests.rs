@@ -290,15 +290,14 @@ async fn an_alias_does_not_keep_a_prepared_canonical_tokenizer_after_cancellatio
         Arc::new(WorkerRegistry::new()),
         None,
     );
-    let mut other = ModelCard::new("other");
-    other.aliases = vec!["short".into()];
-    app.worker_registry
-        .register(Arc::new(
-            BasicWorkerBuilder::new("grpc://other:8000")
-                .model(other)
-                .build(),
-        ))
-        .unwrap();
+    let advertise_alias = |url| {
+        let mut other = ModelCard::new("other");
+        other.aliases = vec!["short".into()];
+        app.worker_registry
+            .register(Arc::new(BasicWorkerBuilder::new(url).model(other).build()))
+            .unwrap();
+    };
+    advertise_alias("grpc://other:8000");
     let preparation = TokenizerPreparation::new(&app);
     preparation.pin("short").unwrap();
     worker_tokenizer(&app, "short", "/tok/old").await;
@@ -309,9 +308,16 @@ async fn an_alias_does_not_keep_a_prepared_canonical_tokenizer_after_cancellatio
     worker_tokenizer(&app, "short", "/tok/current").await;
     ReleaseTokenizerStep::release_if_unserved(&app, "short");
     assert!(app.tokenizer_registry.contains("short"));
-    remove(&app, canonical).await;
+    let mut removal = remove_from_registries(&app, canonical).await;
+    // The canonical registration displaced the alias. A new replica can
+    // advertise it again between registry removal and tokenizer cleanup.
+    advertise_alias("grpc://other-replica:8000");
+    assert_eq!(
+        app.worker_registry.resolve_model_alias("short").as_deref(),
+        Some("other")
+    );
+    ReleaseTokenizerStep.execute(&mut removal).await.unwrap();
     assert!(!app.tokenizer_registry.contains("short"));
-    assert!(app.worker_registry.contains_model("short"));
 }
 
 #[tokio::test]
