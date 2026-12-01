@@ -35,6 +35,8 @@ mod gateway_launch;
 
 #[path = "tokenizer_readiness/local.rs"]
 mod local;
+#[path = "tokenizer_readiness/mesh.rs"]
+mod mesh;
 
 const WAIT: Duration = Duration::from_secs(60);
 // Each scenario launches separate gateway processes on picked loopback ports.
