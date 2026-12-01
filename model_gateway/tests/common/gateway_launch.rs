@@ -253,11 +253,22 @@ impl Gateway {
     /// does not serve within [`EXIT_TIMEOUT`], fails the test with its log.
     /// The caller holds [`serial`] from the moment it picked the ports.
     pub fn start(args: &[String], addr: SocketAddr, log: &Path) -> Self {
+        Self::start_with_env(args, addr, log, &[])
+    }
+
+    /// Starts a gateway with additional variables supplied by its test fixture.
+    pub fn start_with_env(
+        args: &[String],
+        addr: SocketAddr,
+        log: &Path,
+        env: &[(&str, &str)],
+    ) -> Self {
         let file = File::create(log).expect("log file");
         let child = Command::new(env!("CARGO_BIN_EXE_smg"))
             .args(args)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::from(file.try_clone().expect("log handle")))
             .stderr(Stdio::from(file))
