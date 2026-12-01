@@ -53,7 +53,7 @@ async fn secondary_sources_skip_empty_router_paths_and_keep_card_precedence() {
             .await
             .unwrap();
         let preparation = TokenizerPreparation::new(&app);
-        prepare_worker_tokenizers(&app, &[worker], &preparation)
+        prepare_worker_tokenizers(&app, &[worker], &preparation, WorkerOrigin::Local)
             .await
             .unwrap();
         assert_eq!(

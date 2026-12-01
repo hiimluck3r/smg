@@ -1652,7 +1652,7 @@ struct ModelArgs {
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]
     disable_tokenizer_autoload: bool,
 
-    /// Prepare gateway-local tokenizers before admitting locally registered gRPC/ZMQ workers
+    /// Prepare gateway-local tokenizers before admitting gRPC/ZMQ workers and mesh imports
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]
     wait_for_tokenizer: bool,
 

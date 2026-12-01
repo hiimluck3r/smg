@@ -620,8 +620,8 @@ pub struct RouterConfig {
     /// Disable automatic tokenizer loading at startup and worker registration
     #[serde(default)]
     pub disable_tokenizer_autoload: bool,
-    /// Prepare each token-inference worker's tokenizer before local registration publishes it.
-    /// The default keeps asynchronous autoload.
+    /// Prepare each token-inference worker's tokenizer before publishing it locally,
+    /// including mesh imports. Opt-in: the default keeps asynchronous autoload.
     #[serde(default)]
     pub wait_for_tokenizer: bool,
     /// Which parser reads a chat completion's reasoning and tool calls: Symphony
