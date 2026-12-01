@@ -284,90 +284,71 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         &self,
         context: &mut WorkflowContext<TokenizerWorkflowData>,
     ) -> WorkflowResult<StepResult> {
-        let config = &context.data.config;
-        let app_context = require_app_context(context.data.app_context.as_ref())?.clone();
-
-        info!(
-            "Loading tokenizer '{}' (id: {}) from source: {}{}",
-            config.name,
-            config.id,
-            config.source,
-            if config.cache_config.is_some() {
-                " with caching"
-            } else {
-                ""
-            }
-        );
-
-        // Clone needed values before async move
-        let id = config.id.clone();
-        let name = config.name.clone();
-        let source = config.source.clone();
-        let chat_template = config.chat_template_path.clone();
-        let cache_config = config.cache_config.clone();
-        let for_worker = config.for_worker;
-
-        // Load the tokenizer using the registry's load method
-        // This handles: validation, deduplication, and loading
-        let result = app_context
-            .tokenizer_registry
-            .load(&id, &name, &source, || {
-                let source = source.clone();
-                let chat_template = chat_template.clone();
-                let cache_cfg = cache_config.clone();
-                let app_context = app_context.clone();
-                let name = name.clone();
-                let id = id.clone();
-                async move {
-                    let tokenizer = load_tokenizer(
-                        &app_context,
-                        &id,
-                        &name,
-                        &source,
-                        chat_template.as_deref(),
-                        cache_cfg,
-                    )
-                    .await?;
-                    // Recorded under the registry's per-name lock, before the
-                    // entry is published: a reader that sees the entry sees
-                    // the record.
-                    if for_worker {
-                        app_context.worker_loaded_tokenizers.insert(id);
-                    }
-                    Ok(tokenizer)
-                }
-            })
-            .await;
-
-        match result {
-            Ok(outcome) => {
-                let vocab_size = note_load_outcome(&app_context, config, &outcome)?;
-                // A worker's load looks at the worker registry again once it
-                // has published: the removal of the model's last worker while
-                // the load ran found no entry to take.
-                if for_worker && matches!(outcome, LoadOutcome::Loaded { .. }) {
-                    ReleaseTokenizerStep::release_if_unserved(&app_context, &name);
-                }
-
-                // Store vocab size in typed data
-                if let Some(size) = vocab_size {
-                    context.data.vocab_size = Some(size);
-                }
-
-                Ok(StepResult::Success)
-            }
-            Err(e) => {
-                error!("Failed to load tokenizer '{}': {}", name, e);
-                Err(WorkflowError::StepFailed {
-                    step_id: StepId::new("load_tokenizer"),
-                    message: e.to_string(),
-                })
-            }
+        let app_context = require_app_context(context.data.app_context.as_ref())?;
+        if let Some(size) = register_tokenizer(app_context, &context.data.config, None).await? {
+            context.data.vocab_size = Some(size);
         }
+        Ok(StepResult::Success)
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
         true // Network/IO errors are retryable
+    }
+}
+
+/// Load through the same registry from a queued job or a preparing worker.
+/// Passing candidates restricts gRPC fallback to primary-model bundles and
+/// tries unpublished candidates first. With none, use the normal registry order.
+pub(crate) async fn register_tokenizer(
+    app_context: &Arc<AppContext>,
+    config: &TokenizerConfigRequest,
+    candidates: Option<&[Arc<dyn Worker>]>,
+) -> WorkflowResult<Option<usize>> {
+    info!(
+        "Loading tokenizer '{}' (id: {}) from source: {}{}",
+        config.name,
+        config.id,
+        config.source,
+        if config.cache_config.is_some() {
+            " with caching"
+        } else {
+            ""
+        }
+    );
+
+    let result = app_context
+        .tokenizer_registry
+        .load(&config.id, &config.name, &config.source, || async {
+            let tokenizer = load_tokenizer(app_context, config, candidates).await?;
+            // Readers must see ownership when the registry publishes the entry.
+            if config.for_worker {
+                app_context
+                    .worker_loaded_tokenizers
+                    .insert(config.id.clone());
+            }
+            Ok(tokenizer)
+        })
+        .await;
+
+    match result {
+        Ok(outcome) => {
+            let vocab_size = note_load_outcome(app_context, config, &outcome)?;
+            // A worker's load looks at the worker registry again once it
+            // has published: the removal of the model's last worker while
+            // the load ran found no entry to take.
+            if config.for_worker && matches!(outcome, LoadOutcome::Loaded { .. }) {
+                ReleaseTokenizerStep::release_if_unserved(app_context, &config.name);
+            }
+
+            Ok(vocab_size)
+        }
+        Err(e) => {
+            error!("Failed to load tokenizer '{}': {}", config.name, e);
+            Err(WorkflowError::StepFailed {
+                step_id: StepId::new("load_tokenizer"),
+                message: e.to_string(),
+            })
+        }
     }
 }
 
@@ -377,31 +358,23 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
 /// configured.
 async fn load_tokenizer(
     app_context: &AppContext,
-    tokenizer_id: &str,
-    model_id: &str,
-    source: &str,
-    chat_template: Option<&str>,
-    cache_cfg: Option<TokenizerCacheConfig>,
+    config: &TokenizerConfigRequest,
+    candidates: Option<&[Arc<dyn Worker>]>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let base_tokenizer = match load_from_source(source, chat_template).await {
-        Ok(tok) => tok,
+    let chat_template = config.chat_template_path.as_deref();
+    let base_tokenizer = match load_from_source(&config.source, chat_template).await {
+        Ok(tokenizer) => tokenizer,
         Err(local_err) => {
-            debug!(
-                    "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
-                    source, local_err
-                );
-
-            fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template)
-                    .await
-                    .map_err(|worker_err| {
-                        format!(
-                            "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
-                        )
-                    })?
+            debug!(source = %config.source, %local_err, "Local tokenizer load failed, fetching a worker bundle");
+            fetch_tokenizer_from_worker(app_context, &config.id, &config.name, chat_template, candidates)
+                .await
+                .map_err(|worker_err| format!("Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"))?
         }
     };
-
-    Ok(with_optional_cache(base_tokenizer, cache_cfg))
+    Ok(with_optional_cache(
+        base_tokenizer,
+        config.cache_config.clone(),
+    ))
 }
 
 /// The tokenizer the factory makes of `source` and `chat_template`, or the
@@ -564,6 +537,35 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
     ready
 }
 
+/// GetTokenizer serves only a worker's primary model. A candidate names
+/// its canonical card even when a published worker uses that name as an alias.
+fn primary_tokenizer_workers(
+    registry: &WorkerRegistry,
+    model_id: &str,
+    candidates: &[Arc<dyn Worker>],
+) -> Vec<Arc<dyn Worker>> {
+    let preparing = candidates.iter().any(|worker| {
+        worker.model_id() == model_id || worker.models().iter().any(|card| card.id == model_id)
+    });
+    let alias = if preparing {
+        None
+    } else {
+        registry.resolve_model_alias(model_id)
+    };
+    let canonical = alias.as_deref().unwrap_or(model_id);
+    let mut endpoints = std::collections::HashSet::new();
+    candidates
+        .iter()
+        .cloned()
+        .chain(tokenizer_workers(registry, model_id))
+        .filter(|worker| {
+            *worker.connection_mode() == ConnectionMode::Grpc
+                && worker.model_id() == canonical
+                && endpoints.insert(worker.base_url().to_owned())
+        })
+        .collect()
+}
+
 /// Fetch a tokenizer from a serving gRPC worker when local loading fails,
 /// trying sources in the order returned by [`tokenizer_workers`].
 async fn fetch_tokenizer_from_worker(
@@ -571,8 +573,13 @@ async fn fetch_tokenizer_from_worker(
     tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
+    candidates: Option<&[Arc<dyn Worker>]>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let workers = tokenizer_workers(&app_context.worker_registry, model_id);
+    let workers = if let Some(candidates) = candidates {
+        primary_tokenizer_workers(&app_context.worker_registry, model_id, candidates)
+    } else {
+        tokenizer_workers(&app_context.worker_registry, model_id)
+    };
 
     if workers.is_empty() {
         return Err(format!(
