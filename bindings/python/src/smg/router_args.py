@@ -753,7 +753,7 @@ class RouterArgs:
     trust_tenant_header: bool = False
     upstream_http2: bool = False
     upstream_pool_idle_timeout_secs: int = 3
-    # Prepare gateway-local tokenizers before local worker activation.
+    # Prepare gateway-local tokenizers before worker activation (also for mesh imports).
     wait_for_tokenizer: bool = False
     # WebRTC: the UDP bind address (an IP; None = the unspecified address of
     # the host's family)
@@ -2824,7 +2824,7 @@ class RouterArgs:
             f"--{prefix}wait-for-tokenizer",
             action="store_true",
             default=RouterArgs.wait_for_tokenizer,
-            help="Prepare gateway-local tokenizers before admitting locally registered gRPC/ZMQ workers",
+            help="Prepare gateway-local tokenizers before admitting gRPC/ZMQ workers and mesh imports",
         )
         tokenizer_group.add_argument(
             f"--{prefix}parser",

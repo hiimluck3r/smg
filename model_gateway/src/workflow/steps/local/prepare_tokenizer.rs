@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use smg_worker::{identity::basic::ConnectionMode, workflow::WorkerKind};
+use smg_worker::{identity::basic::ConnectionMode, registry::WorkerOrigin, workflow::WorkerKind};
 use wfaas::{
     BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, StepExecutor, StepResult,
     WorkflowContext, WorkflowError, WorkflowResult,
@@ -72,7 +72,7 @@ impl StepExecutor<WorkerWorkflowData> for PrepareTokenizerStep {
             .actual_workers
             .as_ref()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers".to_string()))?;
-        prepare_worker_tokenizers(&app_context, workers, preparation).await?;
+        prepare_worker_tokenizers(&app_context, workers, preparation, WorkerOrigin::Local).await?;
         Ok(StepResult::Success)
     }
 

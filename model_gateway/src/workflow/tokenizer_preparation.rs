@@ -8,7 +8,7 @@ use std::{
 use llm_tokenizer::TokenizerRegistry;
 use openai_protocol::model_card::ModelCard;
 use parking_lot::{Mutex, MutexGuard};
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, registry::WorkerOrigin};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 use wfaas::{StepId, WorkflowError, WorkflowResult};
@@ -90,6 +90,22 @@ impl TokenizerPreparation {
         }
     }
 
+    /// Serialize publication with cancellation and last-worker tokenizer release.
+    /// The callback must be synchronous and must not release a tokenizer.
+    pub(crate) fn with_pins<T>(
+        &self,
+        operation: impl FnOnce(&mut HashSet<String>) -> WorkflowResult<T>,
+    ) -> WorkflowResult<T> {
+        let app_context = self.app_context.upgrade().ok_or_else(Self::closed)?;
+        let mut scopes = app_context.tokenizer_preparations.lock();
+        let models = scopes.get_mut(&self.id).ok_or_else(Self::closed)?;
+        operation(models)
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
     pub(crate) fn commit<T>(
         &self,
         commit: impl FnOnce() -> WorkflowResult<T>,
@@ -154,6 +170,7 @@ pub(crate) async fn prepare_worker_tokenizers(
     app_context: &Arc<AppContext>,
     workers: &[Arc<dyn Worker>],
     preparation: &TokenizerPreparation,
+    origin: WorkerOrigin,
 ) -> WorkflowResult<()> {
     let mut prepared = HashSet::new();
     for worker in workers {
@@ -196,10 +213,19 @@ pub(crate) async fn prepare_worker_tokenizers(
                 id: TokenizerRegistry::generate_id(),
                 name: card.id.clone(),
                 source: source.to_owned(),
-                chat_template_path: card
-                    .chat_template
-                    .clone()
-                    .or_else(|| router.chat_template.clone()),
+                chat_template_path: match origin {
+                    WorkerOrigin::Local => card
+                        .chat_template
+                        .clone()
+                        .or_else(|| router.chat_template.clone()),
+                    WorkerOrigin::Mesh => {
+                        super::worker_events::imported_chat_template(
+                            card.chat_template.as_deref(),
+                            router.chat_template.as_deref(),
+                        )
+                        .await
+                    }
+                },
                 cache_config: router.tokenizer_cache.to_option(),
                 fail_on_duplicate: false,
                 for_worker: true,

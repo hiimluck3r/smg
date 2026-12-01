@@ -6,7 +6,10 @@ use smg_worker::identity::basic::WorkerType;
 use tokio::{sync::mpsc::error::TryRecvError, time::sleep};
 
 use super::*;
-use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+use crate::{
+    app_context::testing::app_context_for_tests, config::RouterConfig,
+    routers::grpc::backend_client::BasicWorkerBuilder,
+};
 
 fn worker_namespace(mesh: &MeshKV) -> Arc<CrdtNamespace> {
     mesh.configure_crdt_prefix(PREFIX, MergeStrategy::LastWriterWins)
@@ -124,6 +127,279 @@ async fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
         sleep(Duration::from_millis(10)).await;
     }
     false
+}
+
+#[tokio::test]
+async fn a_peer_cannot_fill_an_equivalent_local_reservation() {
+    for (reserved_url, published_url) in [
+        ("reserved:8080", "grpc://reserved:8080"),
+        ("grpc://reserved:8080", "reserved:8080"),
+        ("reserved:8080", "http://reserved:8080"),
+        ("http://reserved:8080", "reserved:8080"),
+        ("grpc://reserved:8080", "grpc://reserved:8080"),
+        ("GRPC://reserved:8080", "grpc://reserved:8080"),
+    ] {
+        let mesh = MeshKV::new("node-a".into());
+        let ns = worker_namespace(&mesh);
+        let registry = Arc::new(WorkerRegistry::new());
+        let app = app_context_for_tests(
+            RouterConfig::builder()
+                .wait_for_tokenizer(true)
+                .build_unchecked(),
+            Arc::clone(&registry),
+            None,
+        );
+        let adapter = WorkerSyncAdapter::new_with_context(
+            ns,
+            Arc::clone(&registry),
+            "node-a".into(),
+            cluster_with(&[("node-b", NodeStatus::Alive)]),
+            Arc::downgrade(&app),
+        );
+        let reservation = registry.reserve_id_for_url(reserved_url);
+        adapter.import_prepared_state("peer-worker", sample_state("peer-worker", published_url));
+        assert!(
+            registry.get_by_url(published_url).is_none(),
+            "{reserved_url} must block {published_url}"
+        );
+        assert!(adapter.preparing.lock().by_url.is_empty());
+        assert_eq!(
+            registry.get_id_by_url_or_reservation(reserved_url),
+            Some(reservation)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slotless_replacement_releases_its_claim_when_its_key_stops_being_importable() {
+    for (empty_payload_id, cleanup) in [false, true].into_iter().flat_map(|empty| {
+        ["tombstone", "owner-down", "retired", "reused"].map(|cleanup| (empty, cleanup))
+    }) {
+        let mesh = MeshKV::new("node-a".into());
+        let ns = worker_namespace(&mesh);
+        let registry = Arc::new(WorkerRegistry::new());
+        let app = app_context_for_tests(
+            RouterConfig::builder()
+                .round_robin_policy()
+                .wait_for_tokenizer(true)
+                .build_unchecked(),
+            Arc::clone(&registry),
+            None,
+        );
+        let cluster = cluster_with(&[("node-b", NodeStatus::Alive), ("node-c", NodeStatus::Alive)]);
+        let adapter = WorkerSyncAdapter::new_with_context(
+            Arc::clone(&ns),
+            Arc::clone(&registry),
+            "node-a".into(),
+            Arc::clone(&cluster),
+            Arc::downgrade(&app),
+        );
+        let _slots = Arc::clone(&adapter.preparation_slots)
+            .try_acquire_many_owned(16)
+            .unwrap();
+        let url = "http://pending-mesh:8080";
+        registry.on_remote_worker_state(&remote_worker_state(sample_state("w1", url)));
+        let mut replacement = sample_state("w1", url);
+        replacement.version = 2;
+        replacement.model_id = "cold-model".into();
+        replacement.spec = serde_json::to_vec(&serde_json::json!({
+            "url": url, "connection_mode":"grpc", "runtime_type":"sglang",
+            "labels": {(DISCOVERY_ID_LABEL): "instance-1"},
+            "models":[{"id":"cold-model", "tokenizer_path":"s3://fixture/cold-model"}]
+        }))
+        .unwrap();
+        if empty_payload_id {
+            replacement.worker_id.clear();
+        }
+        ns.put("worker:w1", bincode::serialize(&replacement).unwrap());
+        adapter.sync_key_from_store("worker:w1", "w1");
+        assert!(
+            registry.get_by_url(url).is_none(),
+            "old model must stop routing"
+        );
+        assert!(adapter
+            .preparing
+            .lock()
+            .by_url
+            .get(url)
+            .is_some_and(|pending| pending.key_id == "w1"));
+
+        // Another live key cannot import the obsolete model just because
+        // all preparation permits are busy with other endpoints.
+        ns.put(
+            "worker:w2",
+            bincode::serialize(&WorkerState {
+                owner: "node-c".into(),
+                ..peer_state("w2", url, "instance-2")
+            })
+            .unwrap(),
+        );
+        adapter.sync_key_from_store("worker:w2", "w2");
+        assert!(registry.get_by_url(url).is_none());
+
+        // Every cleanup path uses the authoritative key, including
+        // legacy values with no publisher ID in the payload.
+        match cleanup {
+            "tombstone" => {
+                adapter.start();
+                ns.delete("worker:w1");
+                assert!(
+                    wait_for(|| registry
+                        .get_id_by_url(url)
+                        .is_some_and(|id| id.as_str() == "w2"))
+                    .await,
+                    "the subscription refills a pending-only endpoint before reconciliation"
+                );
+            }
+            "owner-down" => {
+                set_status(&cluster, "node-b", NodeStatus::Down);
+                adapter.refresh_membership();
+                tokio::time::advance(DEAD_OWNER_GRACE).await;
+            }
+            "reused" => {
+                adapter.retire(url, Some("instance-1".into()));
+                // The new instance is seen before the retired key frees the endpoint.
+                adapter.backfill_keys(["worker:w2".into(), "worker:w1".into()]);
+            }
+            _ => adapter.retire(url, None),
+        }
+        if matches!(cleanup, "owner-down" | "retired") {
+            adapter.reconcile_once();
+        }
+        assert!(
+            !adapter.preparing.lock().by_url.contains_key(url),
+            "{cleanup}, empty ID: {empty_payload_id}"
+        );
+        if cleanup == "retired" {
+            assert!(registry.get_by_url(url).is_none());
+            adapter.readmit(url);
+            ns.delete("worker:w1");
+            adapter.reconcile_once();
+        }
+        assert_eq!(registry.get_id_by_url(url).unwrap().as_str(), "w2");
+    }
+}
+
+#[tokio::test]
+async fn completing_preparation_rechecks_its_key_before_releasing_the_endpoint() {
+    use crate::workflow::tokenizer_registration::test_support::tokenizer_dir;
+
+    enum Change {
+        OwnerDown,
+        Tombstone,
+        InvalidState,
+        MoveToHttp,
+    }
+    let tokenizer = tokenizer_dir();
+    for change in [
+        Change::OwnerDown,
+        Change::Tombstone,
+        Change::InvalidState,
+        Change::MoveToHttp,
+    ] {
+        let ns = worker_namespace(&MeshKV::new("node-a".into()));
+        let registry = Arc::new(WorkerRegistry::new());
+        let cluster = cluster_with(&[("node-b", NodeStatus::Alive), ("node-c", NodeStatus::Alive)]);
+        let app = app_context_for_tests(
+            RouterConfig::builder()
+                .wait_for_tokenizer(true)
+                .build_unchecked(),
+            Arc::clone(&registry),
+            None,
+        );
+        let adapter = WorkerSyncAdapter::new_with_context(
+            Arc::clone(&ns),
+            Arc::clone(&registry),
+            "node-a".into(),
+            Arc::clone(&cluster),
+            Arc::downgrade(&app),
+        );
+        let url = "grpc://shared:8080";
+        let bare = "shared:8080";
+        let http = "http://shared:8080";
+        let mut first = owned_state("w1", bare, "node-b");
+        first.model_id = "new-model".into();
+        first.spec = serde_json::to_vec(&serde_json::json!({
+            "url": url, "connection_mode": "grpc", "runtime_type": "sglang",
+            "models": [{"id": "new-model", "tokenizer_path": tokenizer.path()}]
+        }))
+        .unwrap();
+        ns.put("worker:w1", bincode::serialize(&first).unwrap());
+        adapter.sync_key_from_store("worker:w1", "w1");
+        // An old peer without a spec cannot displace a pending import by
+        // omitting the scheme. A separately advertised HTTP transport can join.
+        let legacy = owned_state("legacy", bare, "node-c");
+        ns.put("worker:legacy", bincode::serialize(&legacy).unwrap());
+        adapter.sync_key_from_store("worker:legacy", "legacy");
+        assert!(registry.get_all().is_empty());
+        ns.delete("worker:legacy");
+        let mut separate_http = owned_state("http", http, "node-c");
+        separate_http.spec = serde_json::to_vec(&serde_json::json!({"url": bare})).unwrap();
+        ns.put("worker:http", bincode::serialize(&separate_http).unwrap());
+        adapter.sync_key_from_store("worker:http", "http");
+        assert_eq!(registry.get_id_by_url(http).unwrap().as_str(), "http");
+
+        let mut second = owned_state("w2", url, "node-c");
+        if matches!(change, Change::Tombstone) {
+            second.url = bare.into();
+            second.spec = serde_json::to_vec(&serde_json::json!({"url": url})).unwrap();
+        }
+        ns.put("worker:w2", bincode::serialize(&second).unwrap());
+        adapter.sync_key_from_store("worker:w2", "w2");
+        assert!(registry.get_by_url(url).is_none());
+        assert!(adapter.preparing.lock().by_url.contains_key(url));
+
+        // The single-thread runtime starts the load at the first await below.
+        // Leave subscriptions stopped so its completion sees the change first.
+        match change {
+            Change::OwnerDown => {
+                set_status(&cluster, "node-b", NodeStatus::Down);
+                adapter.refresh_membership();
+            }
+            Change::Tombstone => ns.delete("worker:w1"),
+            Change::InvalidState => ns.put("worker:w1", vec![0xff]),
+            Change::MoveToHttp => {
+                first.version += 1;
+                first.spec = serde_json::to_vec(&serde_json::json!({"url": http})).unwrap();
+                ns.put("worker:w1", bincode::serialize(&first).unwrap());
+                // A refill sees the move before the subscription or tokenizer task.
+                ns.delete("worker:http");
+                adapter.reimport_endpoint(http);
+                assert_eq!(registry.get_id_by_url(url).unwrap().as_str(), "w2");
+            }
+        }
+        assert!(
+            wait_for(|| app.tokenizer_preparations.lock().is_empty()).await,
+            "the original preparation has released its pins"
+        );
+
+        if matches!(change, Change::OwnerDown) {
+            adapter.sync_key_from_store("worker:w2", "w2");
+            assert!(
+                registry.get_by_url(url).is_none(),
+                "the competing key must wait through grace"
+            );
+            set_status(&cluster, "node-b", NodeStatus::Alive);
+            first.url = url.into();
+            ns.put("worker:w1", bincode::serialize(&first).unwrap());
+            adapter.sync_key_from_store("worker:w1", "w1");
+            assert!(
+                wait_for(|| registry
+                    .get_id_by_url(url)
+                    .is_some_and(|id| id.as_str() == "w1"))
+                .await
+            );
+            assert_eq!(registry.get_by_url(url).unwrap().model_id(), "new-model");
+        } else {
+            assert_eq!(
+                registry.get_id_by_url(url).unwrap().as_str(),
+                "w2",
+                "completion refills the released endpoint immediately"
+            );
+        }
+        assert_eq!(registry.get_id_by_url(http).unwrap().as_str(), "http");
+        assert!(adapter.preparing.lock().urls_by_key.is_empty());
+    }
 }
 
 #[tokio::test]
