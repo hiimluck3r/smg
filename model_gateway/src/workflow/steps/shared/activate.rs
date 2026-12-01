@@ -72,18 +72,10 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for ActivateWorke
                 context.data.registration_mode()
             {
                 let worker_id = WorkerId::from_string(worker_id);
-                let status = activation_status(worker);
-                let decide = |held: &Arc<dyn Worker>| {
-                    let mine = Arc::ptr_eq(held, worker);
-                    let leaving = mine && held.status() == WorkerStatus::Draining;
-                    (leaving, status.filter(|_| mine && !leaving))
-                };
-                // The revision is only the call's precondition (`ptr_eq` is
-                // the identity test), and a mesh publication can raise it in
-                // place behind the read: it is read once more.
-                let outcome = registry
-                    .apply_if_revision(&worker_id, worker.revision(), decide)
-                    .or_else(|| registry.apply_if_revision(&worker_id, worker.revision(), decide));
+                let outcome = registry.apply_if_current(&worker_id, worker, |held| {
+                    let leaving = held.status() == WorkerStatus::Draining;
+                    (leaving, activation_status(held).filter(|_| !leaving))
+                });
                 match outcome {
                     Some((true, _)) => {
                         return Err(WorkflowError::StepFailed {
@@ -103,7 +95,7 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for ActivateWorke
                     None => debug!(
                         worker_id = %worker_id.as_str(),
                         worker_url = worker.redacted_url(),
-                        "Replacement not activated: the worker is gone or its revision moved behind both reads"
+                        "Replacement not activated: the worker is gone or has been replaced"
                     ),
                 }
                 continue;

@@ -33,6 +33,9 @@ use zip::{write::SimpleFileOptions, ZipWriter};
 #[path = "common/gateway_launch.rs"]
 mod gateway_launch;
 
+#[path = "tokenizer_readiness/local.rs"]
+mod local;
+
 const WAIT: Duration = Duration::from_secs(60);
 // Each scenario launches separate gateway processes on picked loopback ports.
 // Keep the default parallel cargo test run within the same fixture budget.

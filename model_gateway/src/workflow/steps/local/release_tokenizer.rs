@@ -10,6 +10,7 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 
 use crate::{
     app_context::AppContext,
+    routers::common::snapshot::WorkerRegistry,
     workflow::data::{require_app_context, WorkerRemovalWorkflowData},
 };
 
@@ -19,11 +20,11 @@ use crate::{
 /// (`SubmitTokenizerJobStep`) and nothing unloaded it: every retired model
 /// id kept its tokenizer resident, tens of megabytes each, so model-id churn
 /// grew the registry and the process without bound. Once the removed workers
-/// have left the worker registry, the primary model of every removed worker
-/// is asked after, whatever its wire: the registration step loads under the
-/// primary alone and for the gRPC pipeline alone, but a model served over
-/// both wires keeps its tokenizer until its last worker of either wire
-/// leaves (with autoload off the gateway manages none and the step skips).
+/// have left the worker registry, their primary models are asked after.
+/// Opt-in preparation loads every canonical model of a worker, so its
+/// removal asks after all those models too. A model served over both wires
+/// keeps its tokenizer until its last worker of either wire leaves (with
+/// autoload off the gateway manages none and the step skips).
 /// A model no worker serves any more loses the tokenizer registered under
 /// its id, with the multimodal config that came with it, when a worker's
 /// registration loaded that entry (the registration workflow's loader records
@@ -32,8 +33,8 @@ use crate::{
 /// that published after the model's last worker left releases its own entry,
 /// see `release_if_unserved`): the startup entry and an operator's
 /// registration under a model's name stay. The model's next registration
-/// loads the tokenizer again. A model a removed worker only lists keeps its
-/// entry until a worker whose primary it is leaves.
+/// loads the tokenizer again. With default autoload, a model a removed worker
+/// only lists keeps its entry until a worker whose primary it is leaves.
 pub struct ReleaseTokenizerStep;
 
 #[async_trait]
@@ -57,17 +58,7 @@ impl StepExecutor<WorkerRemovalWorkflowData> for ReleaseTokenizerStep {
             .flatten()
             .chain(&context.data.removed_workers)
             .collect();
-        let mut released = 0usize;
-        for (model_id, entry_id) in Self::candidates(app_context, &removed) {
-            if Self::release(app_context, &model_id, &entry_id) {
-                released += 1;
-            }
-        }
-        debug!(
-            "Released {} tokenizer(s) of the removed workers' models",
-            released
-        );
-
+        Self::release_removed(app_context, &removed);
         Ok(StepResult::Success)
     }
 
@@ -77,34 +68,53 @@ impl StepExecutor<WorkerRemovalWorkflowData> for ReleaseTokenizerStep {
 }
 
 impl ReleaseTokenizerStep {
-    /// The models whose tokenizer is to leave: the primary model of a removed
-    /// worker of either wire (the registration step loads under the primary
-    /// alone; a model served over both wires keeps its entry until its last
-    /// worker of either leaves), served by no worker any more, whose entry a
-    /// worker's registration loaded; with that entry's id, the one the
-    /// release takes (an entry that replaces it under the name is not).
+    pub(crate) fn release_removed(app_context: &Arc<AppContext>, removed: &[&Arc<dyn Worker>]) {
+        for (model_id, entry_id) in Self::candidates(app_context, removed) {
+            Self::release(app_context, &model_id, &entry_id);
+        }
+    }
+
+    fn model_is_served(app_context: &AppContext, model_id: &str) -> bool {
+        if app_context.router_config.wait_for_tokenizer {
+            app_context
+                .worker_registry
+                .contains_canonical_model(model_id)
+        } else {
+            app_context.worker_registry.contains_model(model_id)
+        }
+    }
+
+    /// Worker-owned entries of unserved models, selected by the same model
+    /// scope as autoload: primary only by default, current and registered
+    /// cards with preparation, including cards omitted by a later refresh.
+    /// The inspected entry ID protects a concurrent operator replacement.
     fn candidates(app_context: &AppContext, removed: &[&Arc<dyn Worker>]) -> Vec<(String, String)> {
         let mut asked: HashSet<String> = HashSet::new();
         let mut candidates = Vec::new();
         for worker in removed {
-            let model_id = worker.model_id().to_string();
-            if !asked.insert(model_id.clone())
-                || app_context.worker_registry.contains_model(&model_id)
-            {
-                continue;
-            }
-            let Some(entry) = app_context.tokenizer_registry.get_by_name(&model_id) else {
-                continue;
+            let models = if app_context.router_config.wait_for_tokenizer {
+                WorkerRegistry::policy_model_ids(worker)
+            } else {
+                vec![worker.model_id().to_string()]
             };
-            if !app_context.worker_loaded_tokenizers.contains(&entry.id) {
-                debug!(
-                    model = %model_id,
-                    tokenizer_id = %entry.id,
-                    "Tokenizer of a model no worker serves kept: no worker's registration loaded it"
-                );
-                continue;
+            for model_id in models {
+                if !asked.insert(model_id.clone()) || Self::model_is_served(app_context, &model_id)
+                {
+                    continue;
+                }
+                let Some(entry) = app_context.tokenizer_registry.get_by_name(&model_id) else {
+                    continue;
+                };
+                if !app_context.worker_loaded_tokenizers.contains(&entry.id) {
+                    debug!(
+                        model = %model_id,
+                        tokenizer_id = %entry.id,
+                        "Tokenizer of a model no worker serves kept: no worker's registration loaded it"
+                    );
+                    continue;
+                }
+                candidates.push((model_id, entry.id));
             }
-            candidates.push((model_id, entry.id));
         }
         candidates
     }
@@ -125,13 +135,21 @@ impl ReleaseTokenizerStep {
     /// cut, and a step cut with the removed entry in hand would lose it.
     /// Whether the entry left.
     fn release(app_context: &Arc<AppContext>, model_id: &str, entry_id: &str) -> bool {
+        let preparations = app_context.tokenizer_preparations.lock();
+        if preparations
+            .values()
+            .any(|models| models.contains(model_id))
+            || Self::model_is_served(app_context, model_id)
+        {
+            return false;
+        }
         let Some(entry) = app_context
             .tokenizer_registry
             .remove_if_id(model_id, entry_id)
         else {
             return false;
         };
-        if app_context.worker_registry.contains_model(model_id) {
+        if Self::model_is_served(app_context, model_id) {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "a put-back of a tokenizer a racing registration still needs; nothing waits for it at shutdown, and one cut short is redone by the next start's registration"
@@ -197,7 +215,7 @@ impl ReleaseTokenizerStep {
     /// release takes it by name and id). The per-name lock orders the insert
     /// before any later removal's remove, so this look closes the window.
     pub(crate) fn release_if_unserved(app_context: &Arc<AppContext>, model_id: &str) {
-        if app_context.worker_registry.contains_model(model_id) {
+        if Self::model_is_served(app_context, model_id) {
             return;
         }
         let Some(entry) = app_context.tokenizer_registry.get_by_name(model_id) else {

@@ -51,6 +51,31 @@ fn the_registry_names_what_a_registration_left_in_it() {
         HashMap::from([(id.as_str().to_string(), worker.revision())]),
         "the registration's worker is the entry under its URL"
     );
+    let entries = registry.with_another_write_before_the_lock(
+        |registry| registered_entries(registry, &state),
+        |_| {
+            worker.raise_revision_to(worker.revision() + 1);
+        },
+    );
+    assert_eq!(
+        entries,
+        HashMap::from([(id.as_str().to_string(), worker.revision())]),
+        "an in-place revision raise keeps the exact worker eligible for cleanup"
+    );
+    let entries = registry.with_another_write_before_the_lock(
+        |registry| registered_entries(registry, &state),
+        |registry| {
+            registry.register_or_replace(Arc::new(BasicWorkerBuilder::new(url).build()));
+        },
+    );
+    assert!(
+        entries.is_empty(),
+        "a same-ID replacement cannot donate its revision to the old worker's removal pin"
+    );
+    assert!(
+        registered_entries(&registry, &state).is_empty(),
+        "the replaced worker shares the new revision but not the registry entry's identity"
+    );
     registry.remove(&id);
     let other: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
     registry.register(other).expect("another worker registers");

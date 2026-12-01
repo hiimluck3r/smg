@@ -285,7 +285,13 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         context: &mut WorkflowContext<TokenizerWorkflowData>,
     ) -> WorkflowResult<StepResult> {
         let app_context = require_app_context(context.data.app_context.as_ref())?;
-        if let Some(size) = register_tokenizer(app_context, &context.data.config, None).await? {
+        let candidates = app_context
+            .router_config
+            .wait_for_tokenizer
+            .then_some([].as_slice());
+        if let Some(size) =
+            register_tokenizer(app_context, &context.data.config, candidates).await?
+        {
             context.data.vocab_size = Some(size);
         }
         Ok(StepResult::Success)
@@ -319,6 +325,13 @@ pub(crate) async fn register_tokenizer(
     let result = app_context
         .tokenizer_registry
         .load(&config.id, &config.name, &config.source, || async {
+            // Acquire after the per-name registry lock, so replicas waiting
+            // for the same load do not occupy the cold-load pool.
+            let _load_slot = if app_context.router_config.wait_for_tokenizer {
+                Some(app_context.tokenizer_preparations.load_slot().await?)
+            } else {
+                None
+            };
             let tokenizer = load_tokenizer(app_context, config, candidates).await?;
             // Readers must see ownership when the registry publishes the entry.
             if config.for_worker {
@@ -333,6 +346,7 @@ pub(crate) async fn register_tokenizer(
     match result {
         Ok(outcome) => {
             let vocab_size = note_load_outcome(app_context, config, &outcome)?;
+            app_context.tokenizer_load_failures.clear(&config.name);
             // A worker's load looks at the worker registry again once it
             // has published: the removal of the model's last worker while
             // the load ran found no entry to take.
