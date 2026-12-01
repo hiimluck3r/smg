@@ -66,12 +66,12 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     new,
                 }) => {
                     load_tokenizer_of_import(&context, &worker_id, &new).await;
-                    ReleaseTokenizerStep::release_if_unserved(&context, old.model_id());
+                    ReleaseTokenizerStep::release_removed(&context, &[&old]);
                 }
                 // A peer's tombstone runs no removal workflow, and the origin
                 // went with the worker: every removal asks as that workflow does.
                 Some(WorkerEvent::Removed { worker, .. }) => {
-                    ReleaseTokenizerStep::release_if_unserved(&context, worker.model_id());
+                    ReleaseTokenizerStep::release_removed(&context, &[&worker]);
                 }
                 Some(WorkerEvent::StatusChanged { .. }) => {}
             }
@@ -112,15 +112,27 @@ async fn load_tokenizer_of_import(
         return;
     };
     let spec = &worker.metadata().spec;
-    // The card's template is a path on the owner's node: it is the model's own
-    // where the file stands here too; where not, this node's template is first.
     let card = spec
         .models
         .primary()
-        .and_then(|card| card.chat_template.clone());
-    let chat_template = match card {
-        Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
-        card => context.router_config.chat_template.clone().or(card),
-    };
+        .and_then(|card| card.chat_template.as_deref());
+    let chat_template =
+        imported_chat_template(card, context.router_config.chat_template.as_deref()).await;
     submit_tokenizer_job(context, job_queue, model_id, &spec.labels, chat_template).await;
 }
+
+/// A published template path is local to the owner. Prefer this gateway's
+/// override if that file is absent here.
+pub(crate) async fn imported_chat_template(
+    card: Option<&str>,
+    local: Option<&str>,
+) -> Option<String> {
+    match card {
+        Some(path) if tokio::fs::try_exists(path).await.unwrap_or(false) => Some(path.to_owned()),
+        _ => local.or(card).map(str::to_owned),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/workflow/worker_events/tests.rs"]
+mod tests;

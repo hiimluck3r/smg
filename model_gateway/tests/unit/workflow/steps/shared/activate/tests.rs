@@ -88,10 +88,15 @@ async fn activating_a_registered_worker_publishes_its_status_transition() {
     data.actual_workers = Some(vec![Arc::clone(&worker)]);
     let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
 
-    ActivateWorkersStep
-        .execute(&mut context)
-        .await
-        .expect("activation");
+    let runtime = tokio::runtime::Handle::current();
+    registry.with_another_write_before_the_lock(
+        |_| {
+            runtime
+                .block_on(ActivateWorkersStep.execute(&mut context))
+                .expect("activation")
+        },
+        |_| worker.raise_revision_to(worker.revision() + 1),
+    );
 
     assert_eq!(worker.status(), WorkerStatus::Ready);
     let transition = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {

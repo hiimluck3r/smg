@@ -6,6 +6,7 @@ use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     identity::basic::{ConnectionMode, Worker},
     jobs::WorkerJobAsker,
+    registry::RemoteWorkerState,
     workflow::RemoveFromWorkerRegistryStep,
 };
 use tokio::sync::Notify;
@@ -214,33 +215,161 @@ async fn an_operators_tokenizer_under_a_workers_model_stays() {
     );
 }
 
-/// The registration step loads under a worker's primary model alone, so
-/// the release asks after the primary alone: an endpoint that lists a
-/// second model takes its primary's tokenizer with it and leaves the
-/// listed model's entry.
+/// REST removal of a full mesh import follows the same ownership scope
+/// as its autoload, while default autoload keeps primary-only cleanup.
 #[tokio::test]
-async fn a_model_a_worker_only_lists_keeps_its_entry() {
-    let app_context = app_context();
-    let endpoint: Arc<dyn Worker> = Arc::new(
-        BasicWorkerBuilder::new("http://e:8000")
-            .models(vec![ModelCard::new("a"), ModelCard::new("b")])
-            .label("tokenizer_path", "/tok/shared")
-            .connection_mode(ConnectionMode::Grpc)
-            .build(),
-    );
-    app_context.worker_registry.register(Arc::clone(&endpoint));
-    worker_tokenizer(&app_context, "a", "/tok/shared").await;
-    worker_tokenizer(&app_context, "b", "/tok/shared").await;
+async fn a_listed_models_tokenizer_is_released_when_preparation_owns_it() {
+    for wait_for_tokenizer in [false, true] {
+        let app_context = app_context_for_tests(
+            RouterConfig::builder()
+                .round_robin_policy()
+                .wait_for_tokenizer(wait_for_tokenizer)
+                .build_unchecked(),
+            Arc::new(WorkerRegistry::new()),
+            None,
+        );
+        let url = "http://e:8000";
+        let spec = serde_json::json!({
+            "url": url, "connection_mode":"grpc",
+            "models":[{"id":"a"},{"id":"b"}],
+            "labels":{"tokenizer_path":"/tok/shared"}
+        });
+        app_context
+            .worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: uuid::Uuid::now_v7().to_string(),
+                model_id: "a".into(),
+                url: url.into(),
+                health: true,
+                version: 1,
+                spec: serde_json::to_vec(&spec).unwrap(),
+            });
+        let endpoint = app_context.worker_registry.get_by_url(url).unwrap();
+        assert_eq!(
+            endpoint.models().len(),
+            2,
+            "full mesh spec preserves every card"
+        );
+        worker_tokenizer(&app_context, "a", "/tok/shared").await;
+        worker_tokenizer(&app_context, "b", "/tok/shared").await;
+        worker_tokenizer(&app_context, "c", "/tok/shared").await;
+        app_context
+            .worker_registry
+            .refresh_models(&endpoint, vec![ModelCard::new("a"), ModelCard::new("c")]);
+        assert!(
+            app_context.worker_registry.contains_model("b"),
+            "a refresh keeps the registered model index"
+        );
 
-    remove(&app_context, endpoint).await;
-    assert!(
-        !app_context.tokenizer_registry.contains("a"),
-        "no worker serves the primary any more"
+        remove(&app_context, endpoint).await;
+        assert!(
+            !app_context.tokenizer_registry.contains("a"),
+            "no worker serves the primary any more"
+        );
+        assert_eq!(
+            app_context.tokenizer_registry.contains("b"),
+            !wait_for_tokenizer,
+            "preparation owns listed models; default autoload owns the primary only"
+        );
+        assert_eq!(
+            app_context.tokenizer_registry.contains("c"),
+            !wait_for_tokenizer,
+            "current cards remain release candidates too"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_alias_does_not_keep_a_prepared_canonical_tokenizer_after_cancellation_or_removal() {
+    use crate::workflow::tokenizer_preparation::TokenizerPreparation;
+
+    let app = app_context_for_tests(
+        RouterConfig::builder()
+            .wait_for_tokenizer(true)
+            .build_unchecked(),
+        Arc::new(WorkerRegistry::new()),
+        None,
     );
-    assert!(
-        app_context.tokenizer_registry.contains("b"),
-        "a listed model's entry is not the endpoint's to release"
-    );
+    let mut other = ModelCard::new("other");
+    other.aliases = vec!["short".into()];
+    app.worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://other:8000")
+                .model(other)
+                .build(),
+        ))
+        .unwrap();
+    let preparation = TokenizerPreparation::new(&app);
+    preparation.pin("short").unwrap();
+    worker_tokenizer(&app, "short", "/tok/old").await;
+    preparation.close();
+    assert!(!app.tokenizer_registry.contains("short"));
+
+    let canonical = worker(&app, "grpc://short:8000", "short", "/tok/current");
+    worker_tokenizer(&app, "short", "/tok/current").await;
+    ReleaseTokenizerStep::release_if_unserved(&app, "short");
+    assert!(app.tokenizer_registry.contains("short"));
+    remove(&app, canonical).await;
+    assert!(!app.tokenizer_registry.contains("short"));
+    assert!(app.worker_registry.contains_model("short"));
+}
+
+#[tokio::test]
+async fn registry_replacement_and_removal_release_a_departing_workers_prepared_models() {
+    async fn wait_until_released(app: &AppContext, model: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while app.tokenizer_registry.contains(model) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the registry event releases its tokenizers");
+    }
+
+    for wait in [false, true] {
+        let app = app_context_for_tests(
+            RouterConfig::builder()
+                .wait_for_tokenizer(wait)
+                .build_unchecked(),
+            Arc::new(WorkerRegistry::new()),
+            None,
+        );
+        let url = "grpc://worker:8000";
+        let spec = serde_json::json!({"url":url,"connection_mode":"grpc","models":[{"id":"old"},{"id":"old-secondary"}]});
+        app.worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: uuid::Uuid::now_v7().to_string(),
+                model_id: "old".into(),
+                url: url.into(),
+                health: true,
+                version: 1,
+                spec: serde_json::to_vec(&spec).unwrap(),
+            });
+        for name in ["old", "old-secondary", "orphan"] {
+            worker_tokenizer(&app, name, "/tok/shared").await;
+        }
+        crate::workflow::worker_events::spawn_worker_event_reactions(&app);
+        // Wait until the initial inventory finishes; only subsequent events can release the old worker.
+        wait_until_released(&app, "orphan").await;
+        let local = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .models(vec![
+                    ModelCard::new("local"),
+                    ModelCard::new("local-secondary"),
+                ])
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+        let id = app.worker_registry.register_or_replace(local);
+        wait_until_released(&app, "old").await;
+        assert_eq!(app.tokenizer_registry.contains("old-secondary"), !wait);
+        for name in ["local", "local-secondary"] {
+            worker_tokenizer(&app, name, "/tok/shared").await;
+        }
+        app.worker_registry.remove(&id);
+        wait_until_released(&app, "local").await;
+        assert_eq!(app.tokenizer_registry.contains("local-secondary"), !wait);
+    }
 }
 
 /// With autoload off the gateway manages no tokenizer: every entry is the

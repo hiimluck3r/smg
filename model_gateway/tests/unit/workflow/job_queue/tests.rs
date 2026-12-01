@@ -3448,3 +3448,77 @@ fn no_removal_step_retries_without_end() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_guarded_commit_remains_available_for_cleanup_when_cancellation_does_not_settle() {
+    use smg_worker::{identity::basic::Worker, workflow::WorkerKind};
+    use wfaas::{StepId, StepState, StepStatus};
+
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
+    };
+
+    for wire in [ConnectionMode::Grpc, ConnectionMode::Http] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let app = app_context_for_tests(
+            RouterConfig::builder()
+                .wait_for_tokenizer(true)
+                .build_unchecked(),
+            Arc::clone(&registry),
+            None,
+        );
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://committed:8000")
+                .connection_mode(wire)
+                .build(),
+        );
+        let id = registry.register(Arc::clone(&worker)).unwrap();
+        let mut data = create_worker_workflow_data(
+            WorkerSpec::new(worker.url()),
+            WorkerRegistrationMode::CreateOnly,
+            app,
+            WorkerJobAsker::Api,
+        );
+        data.worker_kind = Some(WorkerKind::Local);
+        data.connection_mode = Some(wire);
+        data.actual_workers = Some(vec![Arc::clone(&worker)]);
+        let preparation = data.host_notes.tokenizer_preparation.clone().unwrap();
+        let instance = WorkflowInstanceId::new();
+        let mut state =
+            WorkflowState::new(instance, WorkflowId::new("worker_registration"), data);
+        state.status = WorkflowStatus::Cancelled;
+        state.step_states.insert(
+            StepId::new("post_commit"),
+            StepState {
+                status: StepStatus::Running,
+                ..StepState::default()
+            },
+        );
+        let engine = WorkerRegistrationEngine::new();
+        engine.state_store().save(state).await.unwrap();
+        let settled = settle_registration(
+            &engine,
+            instance,
+            worker.url(),
+            &preparation,
+            Duration::ZERO,
+        )
+        .await;
+        assert!(
+            preparation.pin("late-commit").is_err(),
+            "no insert can follow the cleanup snapshot"
+        );
+        if wire == ConnectionMode::Grpc {
+            assert_eq!(
+                registered_entries(&registry, &settled.unwrap()),
+                HashMap::from([(id.as_str().to_string(), worker.revision())])
+            );
+        } else {
+            assert!(
+                settled.is_err(),
+                "an unguarded HTTP commit must settle before cleanup"
+            );
+        }
+    }
+}
