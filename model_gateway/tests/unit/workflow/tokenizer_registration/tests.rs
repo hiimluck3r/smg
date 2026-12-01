@@ -29,6 +29,73 @@ fn tokenizer_sources_prefer_ready_and_skip_unhealthy_workers() {
     assert_eq!(statuses, [Ready, Pending]);
 }
 
+#[test]
+fn bundle_sources_distinguish_operator_aliases_from_preparing_canonical_cards() {
+    let registry = WorkerRegistry::new();
+    let worker = |url, cards| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .models(cards)
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        )
+    };
+    let mut canonical = ModelCard::new("canonical");
+    canonical.aliases = vec!["alias".into()];
+    let published = worker("grpc://published:8000", vec![canonical.clone()]);
+    registry.register(Arc::clone(&published)).unwrap();
+    let secondary = worker(
+        "grpc://secondary:8000",
+        vec![ModelCard::new("other"), canonical],
+    );
+    registry.register(secondary).unwrap();
+    let urls = |candidates: &[Arc<dyn Worker>]| {
+        primary_tokenizer_workers(&registry, "alias", candidates)
+            .iter()
+            .map(|worker| worker.url().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        urls(&[]),
+        [published.url()],
+        "operator aliases resolve to a primary"
+    );
+    let primary = worker("grpc://candidate:8000", vec![ModelCard::new("alias")]);
+    assert_eq!(urls(&[Arc::clone(&primary)]), [primary.url()]);
+    let candidate = worker(
+        "grpc://candidate:8000",
+        vec![ModelCard::new("other"), ModelCard::new("alias")],
+    );
+    assert!(
+        urls(&[candidate]).is_empty(),
+        "a secondary cannot donate a bundle"
+    );
+}
+
+#[test]
+fn preparation_tries_the_candidate_first_and_each_endpoint_only_once() {
+    let registry = WorkerRegistry::new();
+    let worker = |url, status| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m"))
+                .connection_mode(ConnectionMode::Grpc)
+                .status(status)
+                .build(),
+        )
+    };
+    let candidate = worker("grpc://candidate:8000", WorkerStatus::Pending);
+    let ready = worker("grpc://ready:8000", WorkerStatus::Ready);
+    registry
+        .register(worker("grpc://candidate:8000", WorkerStatus::Pending))
+        .unwrap();
+    registry.register(Arc::clone(&ready)).unwrap();
+    let sources = primary_tokenizer_workers(&registry, "m", &[Arc::clone(&candidate)]);
+    assert_eq!(sources.len(), 2);
+    assert!(Arc::ptr_eq(&sources[0], &candidate));
+    assert!(Arc::ptr_eq(&sources[1], &ready));
+}
+
 /// A bundle as a worker serves it: a zip archive of `files` and its
 /// SHA-256.
 fn bundle_of<const N: usize>(files: [(&str, String); N]) -> StreamBundle {
@@ -451,7 +518,7 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
             ))
             .expect("register worker");
     }
-    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
+    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None, None)
         .await
         .err()
         .expect("no worker serves a tokenizer");
